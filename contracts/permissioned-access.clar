@@ -1,0 +1,247 @@
+;; permissioned-access.clar
+
+(define-constant ERR-NOT-REGISTERED u100)
+(define-constant ERR-NOT-AUTHORIZED u101)
+(define-constant ERR-INVALID-ROLE u102)
+(define-constant ERR-INVALID-SCOPE u103)
+(define-constant ERR-PERMISSION-ALREADY-GRANTED u104)
+(define-constant ERR-PERMISSION-NOT-FOUND u105)
+(define-constant ERR-INVALID-GRANTEE u106)
+(define-constant ERR-MAX-SCOPES-EXCEEDED u107)
+(define-constant ERR-ORG-NOT-VERIFIED u108)
+(define-constant ERR-ROLE-MISMATCH u109)
+(define-constant ERR-SCOPE-EXPIRED u110)
+(define-constant ERR-INVALID-EXPIRY u111)
+(define-constant ERR-AUTHORITY-NOT-SET u112)
+(define-constant ERR-MULTISIG-THRESHOLD-NOT-MET u113)
+(define-constant ERR-INVALID-VOTER u114)
+(define-constant ERR-VOTE-ALREADY-CAST u115)
+(define-constant ERR-VOTE-NOT-FOUND u116)
+(define-constant ERR-MAX-VOTES-EXCEEDED u117)
+(define-data-var authority (optional principal) none)
+(define-data-var max-scopes-per-user uint u20)
+(define-data-var multisig-threshold uint u2)
+(define-map org-roles principal { role: (string-ascii 20), verified: bool, org-id: uint })
+(define-map user-permissions principal { scopes: (list 20 (tuple (string-ascii 30) uint)), expiry: uint })
+(define-map permission-votes uint { voters: (list 10 principal), approved: bool, target-scope: (string-ascii 30), target-user: principal })
+(define-map active-votes uint uint)
+(define-data-var next-vote-id uint u0)
+(define-read-only (get-org-role (org principal))
+  (map-get? org-roles org)
+)
+(define-read-only (get-user-permissions (user principal))
+  (map-get? user-permissions user)
+)
+(define-read-only (get-vote-status (vote-id uint))
+  (map-get? permission-votes vote-id)
+)
+(define-read-only (is-scope-granted (user principal) (scope (string-ascii 30)))
+  (let ((perms (unwrap! (map-get? user-permissions user) false))
+        (user-scopes (get scopes perms)))
+    (fold
+      (lambda (s has-scope)
+        (if (and has-scope (not (is-eq s has-scope)))
+            (or has-scope (is-eq (get scope-name s) scope))
+            has-scope
+        )
+      )
+      user-scopes
+      false
+    )
+  )
+)
+(define-private (validate-role (role (string-ascii 20)))
+  (if (or (is-eq role "admin") (is-eq role "supplier") (is-eq role "hospital") (is-eq role "verifier"))
+      (ok true)
+      (err ERR-INVALID-ROLE))
+)
+(define-private (validate-scope (scope (string-ascii 30)))
+  (if (or (is-eq scope "read-inventory") (is-eq scope "write-stock") (is-eq scope "query-global") (is-eq scope "audit-logs") (is-eq scope "admin-access"))
+      (ok true)
+      (err ERR-INVALID-SCOPE))
+)
+(define-private (validate-expiry (expiry uint))
+  (if (> expiry block-height)
+      (ok true)
+      (err ERR-INVALID-EXPIRY))
+)
+(define-private (validate-org-verified (org principal))
+  (let ((role-opt (map-get? org-roles org)))
+    (match role-opt
+      r (if (get verified r) (ok true) (err ERR-ORG-NOT-VERIFIED))
+      (err ERR-NOT-REGISTERED)
+    )
+  )
+)
+(define-private (check-authority (caller principal))
+  (let ((auth-opt (var-get authority)))
+    (match auth-opt
+      a (if (is-eq caller a) (ok true) (err ERR-NOT-AUTHORIZED))
+      (err ERR-AUTHORITY-NOT-SET)
+    )
+  )
+)
+(define-private (count-voters (voters (list 10 principal)) (target principal))
+  (fold
+    (lambda (v count)
+      (if (is-eq v target) (+ count u1) count)
+    )
+    voters
+    u0
+  )
+)
+(define-public (set-authority (new-auth principal))
+  (begin
+    (asserts! (is-eq tx-sender .health-org-registry) (err ERR-NOT-AUTHORIZED))
+    (var-set authority (some new-auth))
+    (ok true)
+  )
+)
+(define-public (set-max-scopes (new-max uint))
+  (begin
+    (try! (check-authority tx-sender))
+    (asserts! (> new-max u0) (err u500))
+    (var-set max-scopes-per-user new-max)
+    (ok true)
+  )
+)
+(define-public (set-multisig-threshold (threshold uint))
+  (begin
+    (try! (check-authority tx-sender))
+    (asserts! (and (> threshold u0) (<= threshold u10)) (err u501))
+    (var-set multisig-threshold threshold)
+    (ok true)
+  )
+)
+(define-public (register-org-role (org principal) (role (string-ascii 20)) (org-id uint))
+  (begin
+    (try! (validate-role role))
+    (try! (validate-org-verified org))
+    (map-set org-roles org
+      { role: role, verified: true, org-id: org-id }
+    )
+    (ok true)
+  )
+)
+(define-public (grant-permission-single (grantee principal) (scope (string-ascii 30)) (expiry uint))
+  (begin
+    (try! (check-authority tx-sender))
+    (try! (validate-scope scope))
+    (try! (validate-expiry expiry))
+    (let ((current-perms (map-get? user-permissions grantee))
+          (new-scope-tuple (tuple (scope-name scope) (expiry expiry))))
+      (match current-perms
+        perms
+          (let ((current-scopes (get scopes perms))
+                (new-list (as-max-len? (append current-scopes new-scope-tuple) u20)))
+            (asserts! (is-some new-list) (err ERR-MAX-SCOPES-EXCEEDED))
+            (map-set user-permissions grantee
+              { scopes: (unwrap new-list), expiry: expiry }
+            )
+            (ok true)
+          )
+        (begin
+          (map-set user-permissions grantee
+            { scopes: (list new-scope-tuple), expiry: expiry }
+          )
+          (ok true)
+        )
+      )
+    )
+  )
+)
+(define-public (request-permission-multisig (target-user principal) (scope (string-ascii 30)) (expiry uint))
+  (let ((new-vote-id (var-get next-vote-id)))
+    (begin
+      (try! (validate-scope scope))
+      (try! (validate-expiry expiry))
+      (asserts! (not (is-scope-granted target-user scope)) (err ERR-PERMISSION-ALREADY-GRANTED))
+      (map-set permission-votes new-vote-id
+        { voters: (list ), approved: false, target-scope: scope, target-user: target-user }
+      )
+      (var-set next-vote-id (+ new-vote-id u1))
+      (print { event: "multisig-request", vote-id: new-vote-id, scope: scope })
+      (ok new-vote-id)
+    )
+  )
+)
+(define-public (vote-on-permission (vote-id uint) (approve bool))
+  (let ((vote-opt (map-get? permission-votes vote-id))
+        (voter-role (get role (unwrap! (map-get? org-roles tx-sender) (err ERR-NOT-REGISTERED)))))
+    (match vote-opt
+      v
+        (begin
+          (asserts! (not (is-in-list? tx-sender (get voters v))) (err ERR-VOTE-ALREADY-CAST))
+          (asserts! (is-eq (get role v) "verifier") (err ERR-ROLE-MISMATCH)) ;; only verifiers vote
+          (let ((new-voters (as-max-len? (append (get voters v) tx-sender) u10))
+                (vote-count (len (get voters v)))
+                (threshold (var-get multisig-threshold)))
+            (match new-voters
+              nv
+                (begin
+                  (map-set permission-votes vote-id
+                    { voters: nv, approved: approve, target-scope: (get target-scope v), target-user: (get target-user v) }
+                  )
+                  (if (>= (+ vote-count u1) threshold)
+                      (begin
+                        (try! (grant-permission-single (get target-user v) (get target-scope v) (var-get block-height)))
+                        (print { event: "permission-granted-multisig", vote-id: vote-id })
+                      )
+                      (ok true)
+                  )
+                  (ok true)
+                )
+              (err ERR-MAX-VOTES-EXCEEDED)
+            )
+          )
+        )
+      (err ERR-VOTE-NOT-FOUND)
+    )
+  )
+)
+(define-public (check-access (user principal) (required-scope (string-ascii 30)))
+  (begin
+    (try! (validate-scope required-scope))
+    (if (is-scope-granted user required-scope)
+        (ok true)
+        (err ERR-NOT-AUTHORIZED)
+    )
+  )
+)
+(define-public (revoke-scope (target principal) (scope (string-ascii 30)))
+  (begin
+    (try! (check-authority tx-sender))
+    (try! (validate-scope scope))
+    (let ((perms (map-get? user-permissions target)))
+      (match perms
+        p
+          (let ((scopes (get scopes p))
+                (filtered (filter
+                  (lambda (s) (not (is-eq (get scope-name s) scope)))
+                  scopes
+                )))
+            (map-set user-permissions target
+              { scopes: filtered, expiry: (get expiry p) }
+            )
+            (ok true)
+          )
+        (err ERR-PERMISSION-NOT-FOUND)
+      )
+    )
+  )
+)
+(define-public (revoke-all-permissions (target principal))
+  (begin
+    (try! (check-authority tx-sender))
+    (map-delete user-permissions target)
+    (ok true)
+  )
+)
+(define-public (is-expired (user principal))
+  (let ((perms (map-get? user-permissions user)))
+    (match perms
+      p (if (> (get expiry p) block-height) (ok false) (ok true))
+      (ok true)
+    )
+  )
+)
